@@ -33,12 +33,20 @@ if (-not (Test-Path -LiteralPath (Join-Path $source '.git'))) {
 if ((git -C $source rev-parse HEAD).Trim() -ne $pin) {
     throw 'The local launcher checkout is not at the pinned launcher revision.'
 }
-git -C $source apply --reverse --check --quiet $patch 2>$null
+$automaticPrepare = Join-Path $PSScriptRoot 'automatic-prepare.patch'
+git -C $source apply --reverse --check --quiet $automaticPrepare 2>$null
 if ($LASTEXITCODE) {
-    git -C $source apply --check $patch
-    if ($LASTEXITCODE) { throw 'The launcher patch conflicts with local changes.' }
-    git -C $source apply $patch
-    if ($LASTEXITCODE) { throw 'Could not apply the launcher patch.' }
+    git -C $source apply --reverse --check --quiet $patch 2>$null
+    if ($LASTEXITCODE) {
+        git -C $source apply --check $patch
+        if ($LASTEXITCODE) { throw 'The launcher patch conflicts with local changes.' }
+        git -C $source apply $patch
+        if ($LASTEXITCODE) { throw 'Could not apply the launcher patch.' }
+    }
+    git -C $source apply --check $automaticPrepare
+    if ($LASTEXITCODE) { throw 'The automatic Prepare patch conflicts with local changes.' }
+    git -C $source apply $automaticPrepare
+    if ($LASTEXITCODE) { throw 'Could not apply the automatic Prepare patch.' }
 }
 
 if ($LauncherVersion -and $LauncherVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {

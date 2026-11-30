@@ -1,0 +1,220 @@
+diff --git a/src/home.rs b/src/home.rs
+--- a/src/home.rs
++++ b/src/home.rs
+@@ -872,7 +872,7 @@ impl Launcher {
+                     .child(
+                         div().text_size(px(tokens::BODY)).text_color(rgb(TEXT)).child(
+                             if self.offline_play_selected() {
+-                                "Install the Rust client and prepare it from local Minecraft 26.3 files. You can use a compatible TLauncher installation."
++                                "Prepare automatically finds local Minecraft 26.3 files, including compatible TLauncher installations."
+                             } else {
+                                 "Sign in with a Microsoft account that owns Minecraft Java Edition to install and play the original game."
+                             },
+@@ -881,10 +881,6 @@ impl Launcher {
+                     .child(div().text_size(px(tokens::SMALL)).text_color(rgb(MUTED)).child(tr(
+                         "While you play, Sunrise counts you as playing once a minute. Nothing else is sent.",
+                     )))
+-                    .when(self.offline_play_selected(), |card| card.child(
+-                        crate::frame::button("offline-minecraft-folder", "Choose Minecraft folder")
+-                            .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+-                    ))
+                     .child(
+                         div()
+                             .id("alt-privacy")
+diff --git a/src/frame.rs b/src/frame.rs
+--- a/src/frame.rs
++++ b/src/frame.rs
+@@ -617,8 +617,6 @@ impl Launcher {
+         // can be dealt with, "Details…" a problem with nothing to do but read it.
+         let way_out = if status.is_none() {
+             None
+-        } else if self.prepare_error.is_some() {
+-            Some(crate::sheets::WayOut::MinecraftFolder)
+         } else {
+             self.build_gone()
+                 .filter(|_| !busy)
+diff --git a/src/sheets.rs b/src/sheets.rs
+--- a/src/sheets.rs
++++ b/src/sheets.rs
+@@ -38,8 +38,6 @@ pub(crate) enum Sheet {
+ /// The way out of a problem the play bar raised, as the Notice sheet's one action.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum WayOut {
+-    /// The game's own files were not found: point Sunrise at the Minecraft folder.
+-    MinecraftFolder,
+     /// The build this setup stays on can't be built for any more: follow its channel again.
+     Newest(instances::Channel),
+ }
+@@ -736,13 +734,6 @@ impl Launcher {
+             .collect();
+         let main = |label: SharedString| crate::frame::primary("alt-notice-way-out", label);
+         let way_out = self.ui.sheets.way_out.map(|way| match way {
+-            WayOut::MinecraftFolder => main(tr("Choose Minecraft folder").into()).on_click(
+-                cx.listener(|this, _: &ClickEvent, _, cx| {
+-                    this.close_sheet();
+-                    this.choose_folder(cx);
+-                    cx.notify();
+-                }),
+-            ),
+             // One press follows the channel again, and the build sheet opens on what that chose.
+             WayOut::Newest(channel) => main(match channel {
+                 instances::Channel::Stable => tr("Use the newest Stable").into(),
+diff --git a/crates/smod/src/manifest.rs b/crates/smod/src/manifest.rs
+index 7f3ab8b..f4be1d2 100644
+--- a/crates/smod/src/manifest.rs
++++ b/crates/smod/src/manifest.rs
+@@ -30,6 +30,14 @@ pub const USES_FILE: &str = "uses.json";
+ pub const MAX_USES: u64 = 4 << 20;
+ /// The content manifest API this build loads.
+ pub const API: &str = "0.2";
++
++fn default_capabilities() -> Vec<Capability> {
++    vec![Capability::Registries]
++}
++
++fn default_api() -> String {
++    API.to_owned()
++}
+ /// Namespaces no mod may claim: vanilla's, the convention tags' (mods add
+ /// to those, docs/modding/src/how-to/content-mods.md) and the game's own.
+ const RESERVED_NAMESPACES: [&str; 3] = ["minecraft", "c", "sunrise"];
+@@ -40,6 +48,15 @@ pub const STORAGE_DIR: &str = ".sunrise-mod-data";
+ pub const MAX_WASM_MEMORY_MIB: u32 = 4096;
+ 
+ /// The largest manifest this build reads.
++#[derive(Clone, Debug, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields)]
++struct LegacyEnabledFrom {
++    #[serde(rename = "file")]
++    _file: String,
++    #[serde(rename = "key")]
++    _key: String,
++}
++
+ /// Maximum manifest bytes accepted by package readers and developer tools.
+ pub const MAX_MANIFEST: u64 = 32 << 20;
+ 
+@@ -53,6 +70,14 @@ pub struct Manifest {
+     #[serde(default)]
+     pub description: String,
+     #[serde(default)]
++    pub(crate) builtin: bool,
++    #[serde(default, rename = "library")]
++    _library: bool,
++    #[serde(default, rename = "default_enabled")]
++    _default_enabled: Option<bool>,
++    #[serde(default, rename = "legacy_enabled_from")]
++    _legacy_enabled_from: Vec<LegacyEnabledFrom>,
++    #[serde(default)]
+     pub authors: Vec<String>,
+     /// The Mods screen's `License:` line (a name such as `MIT`); empty shows it as not given.
+     #[serde(default)]
+@@ -70,9 +95,11 @@ pub struct Manifest {
+     #[serde(default)]
+     pub issues: Option<String>,
+     /// The content API line: `0.2`.
++    #[serde(default = "default_api")]
+     pub api: String,
+     #[serde(default)]
+     pub side: Side,
++    #[serde(default = "default_capabilities")]
+     pub capabilities: Vec<Capability>,
+     /// Namespaces besides `id` that the mod's `assets/` and `data/` use, for
+     /// a content mod whose files sit under other names than its id (Towns
+diff --git a/crates/smod/src/packages.rs b/crates/smod/src/packages.rs
+index bee7ded..52fccf4 100644
+--- a/crates/smod/src/packages.rs
++++ b/crates/smod/src/packages.rs
+@@ -48,7 +48,7 @@ pub fn read_native(path: &Path) -> Result<AdjacentManifest, ReadError> {
+         path: path.to_owned(),
+         reason,
+     })?;
+-    if !package.is_native() {
++    if !package.is_native() && !package.manifest.builtin {
+         return Err(ReadError::NotNative {
+             path: path.to_owned(),
+             id: package.manifest.id,
+diff --git a/src/settings.rs b/src/settings.rs
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -431,21 +431,6 @@ impl Launcher {
+             }),
+             picker,
+         );
+-        let minecraft = self.settings.minecraft_dir.as_deref().map_or_else(
+-            || {
+-                tr("Not found yet. Sunrise reads the game's own files from your Minecraft folder.")
+-                    .to_string()
+-            },
+-            short,
+-        );
+-        let source = row(
+-            tr("Minecraft folder"),
+-            minecraft,
+-            div().child(
+-                button("alt-minecraft-folder", tr("Choose…"))
+-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+-            ),
+-        );
+         let args = self.settings_field(
+             "alt-game-args",
+             self.args_focus.clone(),
+@@ -530,7 +515,7 @@ impl Launcher {
+             .flex_col()
+             .gap(px(14.))
+             .child(group(vec![while_playing, args]))
+-            .child(group(vec![source, prune]))
++            .child(group(vec![prune]))
+             .child(group(vec![setup]))
+     }
+ 
+diff --git a/src/launcher_play.rs b/src/launcher_play.rs
+--- a/src/launcher_play.rs
++++ b/src/launcher_play.rs
+@@ -400,25 +400,4 @@ impl Launcher {
+         self.sign_in_state = None;
+         self.sign_in_target = None;
+     }
+-
+-    pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
+-        let paths = cx.prompt_for_paths(PathPromptOptions {
+-            files: false,
+-            directories: true,
+-            multiple: false,
+-            prompt: Some("Choose".into()),
+-        });
+-        cx.spawn(async move |this, cx| {
+-            if let Ok(Ok(Some(mut paths))) = paths.await {
+-                if let Some(path) = paths.pop() {
+-                    let _ = this.update(cx, |this, cx| {
+-                        this.settings.minecraft_dir = Some(path);
+-                        this.save_settings();
+-                        cx.notify();
+-                    });
+-                }
+-            }
+-        })
+-        .detach();
+-    }
+ }
+diff --git a/src/sources.rs b/src/sources.rs
+--- a/src/sources.rs
++++ b/src/sources.rs
+@@ -343,15 +343,11 @@ pub fn not_found(version: &str, checked: &[(PathBuf, String)], chosen: &Path) ->
+     text += &match launcher_of(chosen) {
+         Some(launcher) => format!(
+             "\n  • Launch the {version} instance once in {launcher} so it downloads the game, \
+-             then prepare again.\n  \
+-             • Or choose the folder {launcher} keeps Minecraft {version} in (Minecraft folder › \
+-             Choose… in the launcher, --minecraft on the command line)."
++             then prepare again."
+         ),
+         None => format!(
+             "\n  • Play {version} once in the official Minecraft launcher, or in Prism Launcher, \
+-             MultiMC, the Modrinth App, ATLauncher, GDLauncher or Dawn Client, then prepare again.\n  \
+-             • Or choose the folder where your launcher keeps Minecraft {version} (Minecraft \
+-             folder › Choose… in the launcher, --minecraft on the command line)."
++             MultiMC, the Modrinth App, ATLauncher, GDLauncher or Dawn Client, then prepare again."
+         ),
+     };
+     text
