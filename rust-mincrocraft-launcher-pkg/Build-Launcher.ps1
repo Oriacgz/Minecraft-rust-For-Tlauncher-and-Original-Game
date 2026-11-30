@@ -3,6 +3,7 @@ param(
     [string]$ForkRepository = 'Oriacgz/Minecraft-rust-For-Tlauncher-and-Original-Game',
     [string]$ReleasePublicKey = $env:SUNRISE_FORK_RELEASE_PUBLIC_KEY,
     [string]$MicrosoftApplicationId = $env:SUNRISE_MSA_CLIENT_ID,
+    [string]$LauncherVersion,
     [switch]$Check
 )
 
@@ -40,12 +41,17 @@ if ($LASTEXITCODE) {
     if ($LASTEXITCODE) { throw 'Could not apply the launcher patch.' }
 }
 
+if ($LauncherVersion -and $LauncherVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+    throw 'Use a numeric launcher version, such as 1.1.1.'
+}
+$outFolder = if ($LauncherVersion) { ".local/windows-launcher-$LauncherVersion" } else { '.local/windows-launcher' }
 $cargo = Get-Command cargo -ErrorAction SilentlyContinue
 $cargoPath = if ($cargo) { $cargo.Source } else { Join-Path $env:USERPROFILE '.cargo/bin/cargo.exe' }
 $settings = @{
     SUNRISE_FORK_RELEASE_REPOSITORY = $ForkRepository
     SUNRISE_FORK_RELEASE_PUBLIC_KEY = if ($ReleasePublicKey) { $ReleasePublicKey.Trim() } else { $null }
     SUNRISE_MSA_CLIENT_ID = $MicrosoftApplicationId
+    SUNRISE_LAUNCHER_VERSION = if ($LauncherVersion) { $LauncherVersion } else { $env:SUNRISE_LAUNCHER_VERSION }
     RUSTFLAGS = (@($env:RUSTFLAGS, '-C target-feature=+crt-static') -join ' ').Trim()
 }
 $previous = @{}
@@ -65,7 +71,7 @@ try {
     & $cargoPath build --locked --release --bin sunrise-launcher --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE) { throw 'Launcher build failed.' }
 
-    $out = New-Item -ItemType Directory -Force (Join-Path $project '.local/windows-launcher')
+    $out = New-Item -ItemType Directory -Force (Join-Path $project $outFolder)
     $binary = Join-Path $out.FullName 'sunrise-launcher.exe'
     Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/sunrise-launcher.exe' -Destination $binary -Force
     $zip = Join-Path $out.FullName 'sunrise-launcher-windows-x64.zip'
