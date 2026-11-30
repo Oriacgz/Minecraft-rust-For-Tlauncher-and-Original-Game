@@ -1,0 +1,539 @@
+diff --git a/crates/release-verify/src/lib.rs b/crates/release-verify/src/lib.rs
+index 680aa3d..953953d 100644
+--- a/crates/release-verify/src/lib.rs
++++ b/crates/release-verify/src/lib.rs
+@@ -26,7 +26,15 @@ pub const SIGNATURE_V2: &str = "SHA256SUMS.v2.sig";
+ /// The repository whose releases this build installs and checks: Sunrise's.
+ pub const REPOSITORY: &str = "sunrise-org/sunrise";
+ /// The launcher's own repository: its releases are signed for [`launcher_message`], with [`REPOSITORY`]'s key.
+-pub const LAUNCHER_REPOSITORY: &str = "sunrise-org/sunrise-launcher";
++const FORK_REPOSITORY: Option<&str> = option_env!("SUNRISE_FORK_RELEASE_REPOSITORY");
++pub const GAME_REPOSITORY: &str = match FORK_REPOSITORY {
++    Some(repository) => repository,
++    None => REPOSITORY,
++};
++pub const LAUNCHER_REPOSITORY: &str = match FORK_REPOSITORY {
++    Some(repository) => repository,
++    None => "sunrise-org/sunrise-launcher",
++};
+ 
+ /// Each trusted repository and its keys file: one base64 Ed25519 key per line, as `release-keys.txt` lists them.
+ const REPOSITORIES: &[(&str, &str)] =
+@@ -44,12 +52,17 @@ pub fn trusted_keys() -> Vec<PublicKey> {
+ /// Repository-scoped release trust: a repository in [`REPOSITORIES`] has its file's keys; any other
+ /// repository (upstream's and arismoko's included) has none and fails closed.
+ pub fn trusted_keys_for(repository: &str) -> Vec<PublicKey> {
+-    parse_keys(repository_keys(repository)).unwrap_or_default()
++    let keys = if FORK_REPOSITORY == Some(repository) {
++        option_env!("SUNRISE_FORK_RELEASE_PUBLIC_KEY").unwrap_or_default()
++    } else {
++        repository_keys(repository)
++    };
++    parse_keys(keys).unwrap_or_default()
+ }
+ 
+ /// The keys a launcher release is signed with: [`REPOSITORY`]'s, one key for both kinds, kept apart by [`launcher_message`]'s prefix.
+ pub fn trusted_launcher_keys() -> Vec<PublicKey> {
+-    trusted_keys_for(REPOSITORY)
++    trusted_keys_for(GAME_REPOSITORY)
+ }
+ 
+ /// The version in a launcher release tag, exactly `vX.Y.Z` (no leading zeros), or None: discovery, URLs and signatures take tags only through this.
+diff --git a/src/backend.rs b/src/backend.rs
+index f3368ff..68e26e8 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
+ use std::sync::{Arc, Mutex};
+ 
+ /// Where the game's releases, Nightlies, snapshots and mod SDKs are published, and its bugs reported.
+-pub const GAME_REPO: &str = "sunrise-org/sunrise";
++pub const GAME_REPO: &str = sunrise_launcher_release_verify::GAME_REPOSITORY;
+ /// This launcher's own repository: its releases (what it updates itself from) and links.json.
+ pub const LAUNCHER_REPO: &str = sunrise_launcher_release_verify::LAUNCHER_REPOSITORY;
+ 
+@@ -4147,9 +4147,20 @@ impl WhilePlaying {
+ pub const MAX_CORNERS: u8 = 24;
+ pub const DEFAULT_CORNERS: u8 = 4;
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum PlayMode {
++    Offline,
++    Microsoft,
++}
++
+ #[derive(Default, serde::Serialize, serde::Deserialize)]
+ pub struct Settings {
+     pub selected: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub play_mode: Option<PlayMode>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub offline_name: Option<String>,
+     /// Game asset architecture. Auto preserves the launcher's process-architecture behavior.
+     #[serde(default)]
+     pub game_architecture: GameArchitecture,
+@@ -7075,4 +7086,4 @@ esac"#
+ }
+ 
+ mod messages;
+-pub use messages::Msg;
++pub use messages::{GuiSession, Msg};
+diff --git a/src/backend/messages.rs b/src/backend/messages.rs
+index a65b3bf..d3276cf 100644
+--- a/src/backend/messages.rs
++++ b/src/backend/messages.rs
+@@ -1,5 +1,11 @@
+ use super::*;
+ 
++pub enum GuiSession {
++    Microsoft(crate::account::GameSession),
++    Offline(Option<String>),
++    DeveloperSinglePlayer,
++}
++
+ pub enum Msg {
+     Playing(Option<u64>),
+     Storage(Result<Box<crate::storage::Report>, String>),
+@@ -31,9 +37,8 @@ pub enum Msg {
+     AccountProgress(String, u64, crate::account::session::Phase),
+     AccountHead(String, Option<String>, Option<Vec<[u8; 4]>>, bool),
+     AccountRemoved(String, u64, Result<bool, String>),
+-    /// The owner gate's answer for the game about to start: the selected account's session
+-    /// file (none = offline) and why it plays offline, if it does.
+-    Session(Result<Option<crate::account::GameSession>, crate::account::NoOwner>),
++    /// The identity chosen for the game about to start.
++    Session(Result<GuiSession, String>),
+     JarConsent {
+         jars: Vec<sunrise_launcher_smod::manifest::JarRef>,
+         reply: std::sync::mpsc::Sender<bool>,
+diff --git a/src/developer_play.rs b/src/developer_play.rs
+index 408bc87..f3949e5 100644
+--- a/src/developer_play.rs
++++ b/src/developer_play.rs
+@@ -1,49 +1,63 @@
+ //! Applying account or unsigned-developer sessions to GUI Play.
+ use super::*;
+ 
++fn apply_offline(cmd: &mut std::process::Command, name: Option<&str>) -> Result<(), &'static str> {
++    if cmd.get_args().any(|arg| {
++        matches!(
++            arg.to_string_lossy().split('=').next(),
++            Some("--session-file" | "--session-stdin")
++        )
++    }) {
++        return Err("Remove session arguments from the setup to play Offline.");
++    }
++    cmd.env_remove("SUNRISE_SESSION_FILE")
++        .env_remove("SUNRISE_OFFLINE_REASON");
++    if let Some(name) = name {
++        cmd.arg("--name").arg(name);
++    }
++    Ok(())
++}
++
+ impl Launcher {
+-    pub(super) fn handle_game_session(
+-        &mut self,
+-        session: std::result::Result<Option<account::GameSession>, account::NoOwner>,
+-    ) {
++    pub(super) fn handle_game_session(&mut self, session: Result<backend::GuiSession, String>) {
+         self.load_auth_statuses(false);
+         if let Some(tag) = self.starting_client.take() {
+             let instance_id = self.starting_instance.take();
+             let mut cmd = backend::client_command(&tag);
+             let pass = match session {
+                 Ok(pass) => pass,
+-                Err(refused) => {
+-                    // A keyring that didn't answer isn't a missing owner (#12179).
+-                    if refused.keyring.is_none() {
+-                        self.owner = Some(false);
+-                        self.owner_screen_open = true;
+-                    }
+-                    self.client_error = Some(refused.in_window());
++                Err(error) => {
++                    self.client_error = Some(error);
+                     self.starting_pack = None;
+                     self.joining = None;
+                     self.quick_play = None;
+                     return;
+                 }
+             };
+-            if let Some(session) = pass {
+-                self.owner = Some(true);
+-                // Still play, offline, and say why.
+-                if let Some(e) = session.apply(&mut cmd) {
+-                    self.client_error = Some(trf("Playing offline: {reason}", &[("reason", &e)]));
+-                } else if let Some(e) = account::take_unsaved() {
+-                    self.client_error = Some(e);
++            let offline = match pass {
++                backend::GuiSession::Microsoft(session) => {
++                    self.owner = Some(true);
++                    session.apply(&mut cmd);
++                    self.client_error = account::take_unsaved();
++                    None
+                 }
+-            } else {
+-                if let Err(error) = sunrise_launcher::developer_offline::require_capability(&tag) {
+-                    self.client_error = Some(error);
+-                    self.starting_pack = None;
+-                    self.joining = None;
+-                    self.quick_play = None;
+-                    return;
++                backend::GuiSession::Offline(name) => Some(name),
++                backend::GuiSession::DeveloperSinglePlayer => {
++                    if let Err(error) =
++                        sunrise_launcher::developer_offline::require_capability(&tag)
++                    {
++                        self.client_error = Some(error);
++                        self.starting_pack = None;
++                        self.joining = None;
++                        self.quick_play = None;
++                        return;
++                    }
++                    sunrise_launcher::developer_offline::mark(&mut cmd);
++                    self.client_error =
++                        Some(tr(sunrise_launcher::developer_offline::NOTICE).into());
++                    None
+                 }
+-                sunrise_launcher::developer_offline::mark(&mut cmd);
+-                self.client_error = Some(tr(sunrise_launcher::developer_offline::NOTICE).into());
+-            }
++            };
+             self.accounts = Accounts::load();
+             // A pack's Play button plays that pack; Play plays the selected instance.
+             let (profile, run) = match self.starting_pack.take() {
+@@ -96,9 +110,41 @@ impl Launcher {
+                 .map(|i| i.vars(cmd.get_program()))
+                 .unwrap_or_default();
+             cmd.envs(self.client_vars.iter().map(|(k, v)| (k, v)));
++            if let Some(name) = offline {
++                if let Err(error) = apply_offline(&mut cmd, name.as_deref()) {
++                    self.client_error = Some(error.into());
++                    return;
++                }
++            }
+             let launch = instance.map(|i| i.launch).unwrap_or_default();
+             self.starting_client = Some(tag);
+             jar_launch::client(cmd, launch, run, self.tx.clone());
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::apply_offline;
++    use std::ffi::OsStr;
++    use std::process::Command;
++
++    #[test]
++    fn offline_launch_clears_inherited_session_and_uses_the_saved_name() {
++        let mut game = Command::new("sunrise-client");
++        game.env("SUNRISE_SESSION_FILE", "inherited");
++        apply_offline(&mut game, Some("Player_26")).unwrap();
++        assert_eq!(
++            game.get_args().collect::<Vec<_>>(),
++            [OsStr::new("--name"), OsStr::new("Player_26")]
++        );
++        assert!(game
++            .get_envs()
++            .any(|(key, value)| { key == "SUNRISE_SESSION_FILE" && value.is_none() }));
++        let mut game = Command::new("sunrise-client");
++        apply_offline(&mut game, None).unwrap();
++        assert_eq!(game.get_args().len(), 0);
++        game.arg("--session-file=custom");
++        assert!(apply_offline(&mut game, None).is_err());
++    }
++}
+diff --git a/src/frame.rs b/src/frame.rs
+index c043ee7..fd6bba1 100644
+--- a/src/frame.rs
++++ b/src/frame.rs
+@@ -253,6 +253,13 @@ pub(super) fn button_base(
+ }
+ 
+ impl Launcher {
++    fn offline_play_selected(&self) -> bool {
++        match self.settings.play_mode {
++            Some(mode) => mode == backend::PlayMode::Offline,
++            None => sunrise_launcher::developer_offline::selected(),
++        }
++    }
++
+     /// Also called for world and server destinations. Never send a destination through the
+     /// legacy shortcuts, which skip some of the checks on the main Play action.
+     pub(super) fn play_game(&mut self) {
+@@ -271,7 +278,7 @@ impl Launcher {
+                 Some(tr("This setup does not run Sunrise. Choose a Sunrise setup.").into());
+             return;
+         }
+-        if self.accounts.selected().is_none() && !sunrise_launcher::developer_offline::selected() {
++        if self.accounts.selected().is_none() && !self.offline_play_selected() {
+             let destination = self.quick_play.take();
+             let invite = self.joining.take();
+             self.sign_in_to_play();
+@@ -360,18 +367,23 @@ impl Launcher {
+ 
+     fn dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+         let active = self.selected_instance().cloned();
+-        let name = self.accounts.selected().map(|a| a.name.clone());
++        let offline = self.offline_play_selected();
++        let name = if offline {
++            self.settings.offline_name.clone()
++        } else {
++            self.accounts.selected().map(|a| a.name.clone())
++        };
+         let signed_name = name.is_some();
+         // The player's own face, hat layer and all, once it is read; their letter until then.
+         let head = self
+             .accounts
+             .selected()
+-            .filter(|a| self.profile_heads.has(&a.uuid))
++            .filter(|a| !offline && self.profile_heads.has(&a.uuid))
+             .map(|a| {
+                 self.profile_heads
+                     .draw(Some(&a.uuid), 32., self.scale, &self.theme)
+             });
+-        let signed_in = signed_name || sunrise_launcher::developer_offline::selected();
++        let signed_in = signed_name || offline;
+         let version = active.as_ref().and_then(|i| self.version_of(i));
+         // A game built with mods reads as the build it was made from, like any other.
+         let made_from = version
+@@ -680,7 +692,21 @@ impl Launcher {
+                     cx.notify();
+                 }))
+             });
+-        bar.child(lane).children(action).child(
++        let sign_in_mode = button(
++            "play-sign-in-mode",
++            if offline { "Offline" } else { "Microsoft" },
++        )
++        .on_click(cx.listener(move |this, _, _, cx| {
++            this.settings.play_mode = Some(if offline {
++                backend::PlayMode::Microsoft
++            } else {
++                backend::PlayMode::Offline
++            });
++            this.client_error = None;
++            this.save_settings();
++            cx.notify();
++        }));
++        bar.child(lane).children(action).child(sign_in_mode).child(
+             div()
+                 .relative()
+                 .flex_none()
+diff --git a/src/launcher_play.rs b/src/launcher_play.rs
+index d655d8e..263f769 100644
+--- a/src/launcher_play.rs
++++ b/src/launcher_play.rs
+@@ -229,6 +229,9 @@ impl Launcher {
+             });
+         let mods_tx = self.mods.tx.clone();
+         let auto_enabled = self.settings.auto_updates_mods();
++        let mode = self.settings.play_mode;
++        let offline_name = self.settings.offline_name.clone();
++        let microsoft_account = self.accounts.selected().map(|account| account.uuid.clone());
+         std::thread::spawn(move || {
+             // One line per step: a terminal run shows where Play stops (#12179).
+             backend::play_step("checking the game's assets");
+@@ -241,10 +244,23 @@ impl Launcher {
+                 }
+             }
+             backend::play_step("reading the sign-in");
+-            let session = if sunrise_launcher::developer_offline::enabled(&tag) {
+-                Ok(None)
+-            } else {
+-                account::session_for_game(&backend::game_home()).map(Some)
++            let session = match mode {
++                Some(backend::PlayMode::Offline) => Ok(backend::GuiSession::Offline(offline_name)),
++                None if sunrise_launcher::developer_offline::enabled(&tag) => {
++                    Ok(backend::GuiSession::DeveloperSinglePlayer)
++                }
++                _ => microsoft_account
++                    .ok_or_else(|| account::NoOwner::default().in_window())
++                    .and_then(|who| account::session_for_game_as(&backend::game_home(), &who))
++                    .and_then(|session| {
++                        if session.file.is_some() {
++                            Ok(backend::GuiSession::Microsoft(session))
++                        } else {
++                            Err(session.offline.unwrap_or_else(|| {
++                                "Microsoft sign-in did not provide a session. Sign in again or switch to Offline.".into()
++                            }))
++                        }
++                    }),
+             };
+             backend::play_step("starting the game");
+             let _ = tx.send(Msg::Session(session));
+diff --git a/src/servers_page.rs b/src/servers_page.rs
+index 5cc17ad..47ca688 100644
+--- a/src/servers_page.rs
++++ b/src/servers_page.rs
+@@ -57,6 +57,7 @@ pub(super) enum Field {
+     Port,
+     Token,
+     Email,
++    OfflineName,
+     /// The instance dialog's (`instances_page.rs`).
+     InstanceName,
+     InstanceGroup,
+@@ -1167,6 +1168,7 @@ impl Launcher {
+             Field::Port => self.save_port(),
+             Field::Token => self.save_token(),
+             Field::Email => self.invite_friend(),
++            Field::OfflineName => self.save_offline_player_name(),
+             Field::InstanceName
+             | Field::InstanceGroup
+             | Field::JavaArgs
+diff --git a/src/settings.rs b/src/settings.rs
+index 2315353..1dd7b9e 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -65,7 +65,7 @@ pub(super) struct SettingsView {
+     pub(super) section: Section,
+     languages: bool,
+     setup: bool,
+-    note: Option<String>,
++    pub(super) note: Option<String>,
+ }
+ 
+ /// A card of rows with a rule between them.
+@@ -390,6 +390,10 @@ impl Launcher {
+                 )),
+             ),
+         ));
++        rows.push(self.offline_player_row(cx));
++        if let Some(note) = &self.ui.settings.note {
++            rows.push(hint(note.clone()));
++        }
+         group(rows)
+     }
+ 
+diff --git a/src/switch_page.rs b/src/switch_page.rs
+index b8c4661..2bc4147 100644
+--- a/src/switch_page.rs
++++ b/src/switch_page.rs
+@@ -1,8 +1,90 @@
+ //! Who plays: the top bar's quick switch (a menu under the account chip) between the signed-in
+ //! Microsoft accounts.
+ use super::*;
++use crate::servers_page::Field;
++
++fn valid_offline_name(name: &str) -> bool {
++    (3..=16).contains(&name.len())
++        && name
++            .bytes()
++            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
++}
++
++#[cfg(windows)]
++fn tlauncher_name(profile: &[u8]) -> Option<String> {
++    let profile: serde_json::Value = serde_json::from_slice(profile).ok()?;
++    let selected = profile.get("selectedAccountUUID")?.as_str()?;
++    let account = profile.get("accounts")?.get(selected)?;
++    ["displayName", "username"]
++        .into_iter()
++        .filter_map(|field| account.get(field)?.as_str())
++        .find(|name| valid_offline_name(name))
++        .map(str::to_owned)
++}
+ 
+ impl Launcher {
++    pub(super) fn save_offline_player_name(&mut self) {
++        let name = self.servers.value(Field::OfflineName).trim().to_owned();
++        if !name.is_empty() && !valid_offline_name(&name) {
++            self.ui.settings.note = Some("Use 3–16 letters, digits, or underscores.".into());
++            return;
++        }
++        self.set_offline_player_name((!name.is_empty()).then_some(name));
++    }
++
++    fn set_offline_player_name(&mut self, name: Option<String>) {
++        let old = std::mem::replace(&mut self.settings.offline_name, name);
++        self.ui.settings.note = match self.settings.save() {
++            Ok(()) => Some("Offline name saved.".into()),
++            Err(error) => {
++                self.settings.offline_name = old;
++                Some(error)
++            }
++        };
++    }
++
++    pub(super) fn offline_player_row(&mut self, cx: &mut Context<Self>) -> Div {
++        let input = self.field(Field::OfflineName, "Offline player name", 160., cx);
++        let actions = div().flex().gap(px(6.)).child(input).child(
++            crate::frame::button("save-offline-player-name", tr("Save")).on_click(cx.listener(
++                |this, _, _, cx| {
++                    this.save_offline_player_name();
++                    cx.notify();
++                },
++            )),
++        );
++        #[cfg(windows)]
++        let actions = actions.child(
++            crate::frame::button("import-tlauncher-name", "Use TLauncher name").on_click(
++                cx.listener(|this, _, _, cx| {
++                    let name = std::env::var_os("APPDATA")
++                        .map(std::path::PathBuf::from)
++                        .and_then(|root| {
++                            std::fs::read(root.join(".minecraft/TlauncherProfiles.json")).ok()
++                        })
++                        .and_then(|profile| tlauncher_name(&profile));
++                    if let Some(name) = name {
++                        this.servers.text(Field::OfflineName).set(name.clone());
++                        this.set_offline_player_name(Some(name));
++                    } else {
++                        this.ui.settings.note = Some(
++                            "Select a profile in TLauncher or enter your name manually.".into(),
++                        );
++                    }
++                    cx.notify();
++                }),
++            ),
++        );
++        crate::settings::row(
++            "Offline player name",
++            self.settings
++                .offline_name
++                .as_deref()
++                .unwrap_or("Generated by the game"),
++            actions,
++        )
++    }
++
+     pub(super) fn play_as(&mut self, uuid: &str) {
+         let mut accounts = Accounts::load();
+         let done = accounts.play_as(uuid).and_then(|()| accounts.save());
+@@ -12,3 +94,33 @@ impl Launcher {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn switching_modes_keeps_the_saved_offline_name() {
++        let mut settings =
++            backend::Settings::parse(r#"{"play_mode":"offline","offline_name":"Player_26"}"#);
++        assert_eq!(settings.play_mode, Some(backend::PlayMode::Offline));
++        settings.play_mode = Some(backend::PlayMode::Microsoft);
++        let settings = backend::Settings::parse(&serde_json::to_string(&settings).unwrap());
++        assert_eq!(settings.play_mode, Some(backend::PlayMode::Microsoft));
++        assert_eq!(settings.offline_name.as_deref(), Some("Player_26"));
++        assert_eq!(backend::Settings::parse("{}").play_mode, None);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn tlauncher_import_uses_the_selected_playable_profile() {
++        let profile = br#"{"selectedAccountUUID":"selected","accounts":{
++            "other":{"displayName":"OtherPlayer"},
++            "selected":{"displayName":"Player_26","username":"account@example.com",
++                        "accessToken":"ignored"}}}"#;
++        assert_eq!(tlauncher_name(profile).as_deref(), Some("Player_26"));
++        let missing = br#"{"selectedAccountUUID":"missing","accounts":{
++            "other":{"displayName":"OtherPlayer"}}}"#;
++        assert_eq!(tlauncher_name(missing), None);
++    }
++}

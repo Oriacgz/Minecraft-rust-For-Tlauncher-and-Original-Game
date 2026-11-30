@@ -1,0 +1,61 @@
+name: Sign fork Windows artifacts
+
+on:
+  push:
+    tags: ['fork-sign-game-v*', 'fork-sign-launcher-v*']
+
+jobs:
+  sign:
+    if: github.repository == 'Oriacgz/Minecraft-rust-For-Tlauncher-and-Original-Game'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci/sign_release.sh
+          sparse-checkout-cone-mode: false
+      - name: Download draft artifacts
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF_NAME" in
+            fork-sign-game-v*) tag="${GITHUB_REF_NAME#fork-sign-game-}"; assets=(sunrise-windows-x64.zip) ;;
+            fork-sign-launcher-v*) tag="${GITHUB_REF_NAME#fork-sign-launcher-}"; assets=(sunrise-launcher.exe sunrise-launcher-windows-x64.zip) ;;
+            *) exit 1 ;;
+          esac
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate |
+            jq -es --arg tag "$tag" '[.[][] | select(.draft and .tag_name == $tag)] | if length == 1 then .[0] else error("expected one matching draft") end')
+          mkdir dist
+          for file in "${assets[@]}" SHA256SUMS; do
+            id=$(jq -er --arg file "$file" '.assets[] | select(.name == $file) | .id' <<< "$draft")
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "dist/$file"
+          done
+          (cd dist && sha256sum --check SHA256SUMS)
+      - name: Sign draft checksums
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          TAG: ${{ steps.draft.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_SIGNING_KEY"
+          case "$GITHUB_REF_NAME" in
+            fork-sign-game-*)
+              bash tools/ci/sign_release.sh "$TAG" dist/sunrise-windows-x64.zip ;;
+            fork-sign-launcher-*)
+              LAUNCHER_FOR="$TAG" bash tools/ci/sign_release.sh "launcher@${TAG#v}" dist/sunrise-launcher.exe dist/sunrise-launcher-windows-x64.zip
+              mv dist/SHA256SUMS.launcher.sig dist/SHA256SUMS.sig ;;
+          esac
+          test -s dist/SHA256SUMS.sig
+      - name: Attach signed checksums to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.draft.outputs.tag }}
+        run: gh release upload "$TAG" dist/SHA256SUMS dist/SHA256SUMS.sig --clobber
